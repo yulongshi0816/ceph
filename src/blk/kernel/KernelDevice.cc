@@ -84,6 +84,44 @@ static bool is_disk(const struct stat& st)
 #endif
 }
 
+static inline uint64_t mono_now_ns()
+{
+  return static_cast<uint64_t>(
+    std::chrono::duration_cast<std::chrono::nanoseconds>(
+      ceph::mono_clock::now().time_since_epoch()).count());
+}
+
+void KernelDevice::_record_io_lat(int base_counter, uint64_t lat_us) const
+{
+  if (logger) {
+    logger->inc(base_counter + _lat_us_to_bucket(lat_us));
+  }
+}
+
+void KernelDevice::_update_inflight_stats(uint64_t now_ms)
+{
+  if (!logger) {
+    return;
+  }
+  if (last_inflight_poll_ms > 0 && now_ms < last_inflight_poll_ms + 100) {
+    return;
+  }
+  uint64_t inflight = inflight_tracker.count();
+  uint64_t oldest_ms = inflight_tracker.oldest_age_ms(now_ms);
+  logger->set(l_blk_kernel_device_inflight, inflight);
+  logger->set(l_blk_kernel_device_oldest_inflight_ms, oldest_ms);
+  uint64_t stall_thr = cct->_conf.get_val<uint64_t>("bdev_io_stall_threshold_ms");
+  if (stall_thr == 0) {
+    stall_thr = rotational ? 3000ULL : 500ULL;
+  }
+  if (oldest_ms >= stall_thr &&
+      last_inflight_poll_ms > 0 && now_ms > last_inflight_poll_ms) {
+    logger->inc(l_blk_kernel_device_stall_ms_total,
+                now_ms - last_inflight_poll_ms);
+  }
+  last_inflight_poll_ms = now_ms;
+}
+
 KernelDevice::KernelDevice(CephContext* cct, aio_callback_t cb, void *cbpriv, aio_callback_t d_cb, void *d_cbpriv, const char* dev_name)
   : BlockDevice(cct, cb, cbpriv),
     aio(false), dio(false),
@@ -124,6 +162,61 @@ KernelDevice::KernelDevice(CephContext* cct, aio_callback_t cb, void *cbpriv, ai
             "Number of discard ops issued to kernel device");
   b.add_u64_counter(l_blk_kernel_discard_threads, "discard_threads",
             "Number of discard threads running");
+
+  static constexpr const char* read_bucket_names[10] = {
+    "read_lat_lt_1ms", "read_lat_lt_2ms", "read_lat_lt_5ms", "read_lat_lt_10ms",
+    "read_lat_lt_20ms", "read_lat_lt_50ms", "read_lat_lt_100ms",
+    "read_lat_lt_200ms", "read_lat_lt_500ms", "read_lat_ge_500ms",
+  };
+  static constexpr const char* write_bucket_names[10] = {
+    "write_lat_lt_1ms", "write_lat_lt_2ms", "write_lat_lt_5ms", "write_lat_lt_10ms",
+    "write_lat_lt_20ms", "write_lat_lt_50ms", "write_lat_lt_100ms",
+    "write_lat_lt_200ms", "write_lat_lt_500ms", "write_lat_ge_500ms",
+  };
+  static constexpr const char* flush_bucket_names[10] = {
+    "flush_lat_lt_1ms", "flush_lat_lt_2ms", "flush_lat_lt_5ms", "flush_lat_lt_10ms",
+    "flush_lat_lt_20ms", "flush_lat_lt_50ms", "flush_lat_lt_100ms",
+    "flush_lat_lt_200ms", "flush_lat_lt_500ms", "flush_lat_ge_500ms",
+  };
+  for (int i = 0; i < 10; ++i) {
+    b.add_u64_counter(l_blk_kernel_device_read_lat_lt_1ms + i,
+                      read_bucket_names[i],
+                      "Direct read latency histogram bucket");
+  }
+  for (int i = 0; i < 10; ++i) {
+    b.add_u64_counter(l_blk_kernel_device_write_lat_lt_1ms + i,
+                      write_bucket_names[i],
+                      "Write latency histogram bucket");
+  }
+  for (int i = 0; i < 10; ++i) {
+    b.add_u64_counter(l_blk_kernel_device_flush_lat_lt_1ms + i,
+                      flush_bucket_names[i],
+                      "Flush latency histogram bucket");
+  }
+  b.add_u64_counter(l_blk_kernel_device_read_lat_sum_us, "read_lat_sum_us",
+                    "Cumulative direct read latency in microseconds");
+  b.add_u64_counter(l_blk_kernel_device_write_lat_sum_us, "write_lat_sum_us",
+                    "Cumulative write latency in microseconds");
+  b.add_u64_counter(l_blk_kernel_device_flush_lat_sum_us, "flush_lat_sum_us",
+                    "Cumulative flush latency in microseconds");
+  b.add_u64_counter(l_blk_kernel_device_read_bytes, "read_bytes",
+                    "Direct read bytes completed", NULL,
+                    PerfCountersBuilder::PRIO_USEFUL, unit_t(UNIT_BYTES));
+  b.add_u64_counter(l_blk_kernel_device_write_bytes, "write_bytes",
+                    "Write bytes completed", NULL,
+                    PerfCountersBuilder::PRIO_USEFUL, unit_t(UNIT_BYTES));
+  b.add_u64_counter(l_blk_kernel_device_buffered_read_ops, "buffered_read_ops",
+                    "Number of buffered read ops (excluded from direct read latency)");
+  b.add_u64_counter(l_blk_kernel_device_buffered_read_ge_500ms, "buffered_read_ge_500ms",
+                    "Number of buffered read ops taking >= 500ms");
+  b.add_u64(l_blk_kernel_device_inflight, "inflight",
+            "Current number of in-flight IOs (async AIO and sync IO)");
+  b.add_u64(l_blk_kernel_device_oldest_inflight_ms, "oldest_inflight_ms",
+            "Age in milliseconds of the oldest in-flight IO");
+  b.add_u64_counter(l_blk_kernel_device_stall_ms_total, "stall_ms_total",
+                    "Cumulative milliseconds with an in-flight IO older than stall threshold");
+  b.add_u64_counter(l_blk_kernel_device_io_errors, "io_errors",
+                    "Number of IO errors returned by kernel device");
 
   logger.reset(b.create_perf_counters());
   cct->get_perfcounters_collection()->add(logger.get());
@@ -577,14 +670,28 @@ int KernelDevice::flush()
     _exit(1);
   }
   utime_t start = ceph_clock_now();
-  int r = ::fdatasync(fd_directs[WRITE_LIFE_NOT_SET]);
-  utime_t end = ceph_clock_now();
-  utime_t dur = end - start;
+  uint64_t flush_start_ns = mono_now_ns();
+  int r = 0;
+  {
+    ScopedInflight inflight_guard(inflight_tracker, flush_start_ns / 1000000ULL);
+    r = ::fdatasync(fd_directs[WRITE_LIFE_NOT_SET]);
+  }
+  uint64_t flush_end_ns = mono_now_ns();
   if (r < 0) {
+    if (logger) {
+      logger->inc(l_blk_kernel_device_io_errors);
+    }
     r = -errno;
     derr << __func__ << " fdatasync got: " << cpp_strerror(r) << dendl;
     ceph_abort();
   }
+  uint64_t flush_lat_us = (flush_end_ns - flush_start_ns) / 1000ULL;
+  _record_io_lat(l_blk_kernel_device_flush_lat_lt_1ms, flush_lat_us);
+  if (logger) {
+    logger->inc(l_blk_kernel_device_flush_lat_sum_us, flush_lat_us);
+  }
+  utime_t end = ceph_clock_now();
+  utime_t dur = end - start;
   dout(5) << __func__ << " in " << dur << dendl;;
   return r;
 }
@@ -784,6 +891,37 @@ void KernelDevice::_aio_thread()
     }
     if (r > 0) {
       dout(30) << __func__ << " got " << r << " completed aios" << dendl;
+      // Record latencies for the entire completed batch before running any
+      // completion callbacks so callback overhead does not inflate later IOs.
+      uint64_t complete_ns = mono_now_ns();
+      for (int i = 0; i < r; ++i) {
+	inflight_tracker.end(aio[i]->inflight_slot);
+	long rv = aio[i]->get_return_value();
+	if (rv < 0) {
+	  if (logger) {
+	    logger->inc(l_blk_kernel_device_io_errors);
+	  }
+	} else if (aio[i]->submit_ns > 0) {
+	  uint64_t lat_us = (complete_ns >= aio[i]->submit_ns)
+	    ? (complete_ns - aio[i]->submit_ns) / 1000ULL : 0;
+	  if (aio[i]->is_read) {
+	    _record_io_lat(l_blk_kernel_device_read_lat_lt_1ms, lat_us);
+	    if (logger) {
+	      logger->inc(l_blk_kernel_device_read_lat_sum_us, lat_us);
+	      logger->inc(l_blk_kernel_device_read_bytes, aio[i]->length);
+	    }
+	  } else {
+	    _record_io_lat(l_blk_kernel_device_write_lat_lt_1ms, lat_us);
+	    if (logger) {
+	      logger->inc(l_blk_kernel_device_write_lat_sum_us, lat_us);
+	      logger->inc(l_blk_kernel_device_write_bytes, aio[i]->length);
+	    }
+	  }
+	}
+      }
+      // Update in-flight stats before running completion callbacks so slow
+      // callbacks do not make un-reaped IOs appear stalled.
+      _update_inflight_stats(complete_ns / 1000000ULL);
       for (int i = 0; i < r; ++i) {
 	IOContext *ioc = static_cast<IOContext*>(aio[i]->priv);
 	_aio_log_finish(ioc, aio[i]->offset, aio[i]->length);
@@ -853,6 +991,8 @@ void KernelDevice::_aio_thread()
           ioc->try_aio_wake();
 	}
       }
+    } else {
+      _update_inflight_stats(mono_now_ns() / 1000000ULL);
     }
     if (cct->_conf->bdev_debug_aio) {
       utime_t now = ceph_clock_now();
@@ -1132,6 +1272,13 @@ void KernelDevice::aio_submit(IOContext *ioc)
   ceph_assert(ioc->num_pending.load() == 0);  // we should be only thread doing this
   ceph_assert(ioc->pending_aios.size() == 0);
 
+  uint64_t submit_ns = mono_now_ns();
+  uint64_t submit_ms = submit_ns / 1000000ULL;
+  for (auto p = ioc->running_aios.begin(); p != e; ++p) {
+    p->submit_ns = submit_ns;
+    p->inflight_slot = inflight_tracker.begin(submit_ms);
+  }
+
   if (cct->_conf->bdev_debug_aio) {
     list<aio_t>::iterator p = ioc->running_aios.begin();
     while (p != e) {
@@ -1175,6 +1322,8 @@ int KernelDevice::_sync_write(uint64_t off, bufferlist &bl, bool buffered, int w
   vector<iovec> iov;
   bl.prepare_iov(&iov);
 
+  uint64_t write_start_ns = mono_now_ns();
+  ScopedInflight inflight_guard(inflight_tracker, write_start_ns / 1000000ULL);
   auto left = len;
   auto o = off;
   size_t idx = 0;
@@ -1183,6 +1332,9 @@ int KernelDevice::_sync_write(uint64_t off, bufferlist &bl, bool buffered, int w
       &iov[idx], iov.size() - idx, o);
 
     if (r < 0) {
+      if (logger) {
+        logger->inc(l_blk_kernel_device_io_errors);
+      }
       r = -errno;
       derr << __func__ << " pwritev error: " << cpp_strerror(r) << dendl;
       return r;
@@ -1211,12 +1363,22 @@ int KernelDevice::_sync_write(uint64_t off, bufferlist &bl, bool buffered, int w
     // initiate IO and wait till it completes
     auto r = ::sync_file_range(fd_buffereds[WRITE_LIFE_NOT_SET], off, len, SYNC_FILE_RANGE_WRITE|SYNC_FILE_RANGE_WAIT_AFTER|SYNC_FILE_RANGE_WAIT_BEFORE);
     if (r < 0) {
+      if (logger) {
+        logger->inc(l_blk_kernel_device_io_errors);
+      }
       r = -errno;
       derr << __func__ << " sync_file_range error: " << cpp_strerror(r) << dendl;
       return r;
     }
   }
 #endif
+  uint64_t write_end_ns = mono_now_ns();
+  uint64_t write_lat_us = (write_end_ns - write_start_ns) / 1000ULL;
+  _record_io_lat(l_blk_kernel_device_write_lat_lt_1ms, write_lat_us);
+  if (logger) {
+    logger->inc(l_blk_kernel_device_write_lat_sum_us, write_lat_us);
+    logger->inc(l_blk_kernel_device_write_bytes, len);
+  }
 
   io_since_flush.store(true);
 
@@ -1548,10 +1710,16 @@ int KernelDevice::read(uint64_t off, uint64_t len, bufferlist *pbl,
   _aio_log_start(ioc, off, len);
 
   auto start1 = mono_clock::now();
+  uint64_t read_start_ns = mono_now_ns();
 
   auto p = ceph::buffer::ptr_node::create(create_custom_aligned(len, ioc));
-  int r = ::pread(choose_fd(buffered,  WRITE_LIFE_NOT_SET),
-		  p->c_str(), len, off);
+  int r = 0;
+  {
+    ScopedInflight inflight_guard(inflight_tracker, read_start_ns / 1000000ULL);
+    r = ::pread(choose_fd(buffered,  WRITE_LIFE_NOT_SET),
+		p->c_str(), len, off);
+  }
+  uint64_t read_end_ns = mono_now_ns();
   auto age = cct->_conf->bdev_debug_aio_log_age;
   if (mono_clock::now() - start1 >= make_timespan(age)) {
     derr << __func__ << " stalled read "
@@ -1563,6 +1731,9 @@ int KernelDevice::read(uint64_t off, uint64_t len, bufferlist *pbl,
     add_stalled_read_event();
   }
   if (r < 0) {
+    if (logger) {
+      logger->inc(l_blk_kernel_device_io_errors);
+    }
     if (ioc->allow_eio && is_expected_ioerr(-errno)) {
       r = -EIO;
     } else {
@@ -1573,6 +1744,21 @@ int KernelDevice::read(uint64_t off, uint64_t len, bufferlist *pbl,
     goto out;
   }
   ceph_assert((uint64_t)r == len);
+  if (buffered) {
+    if (logger) {
+      logger->inc(l_blk_kernel_device_buffered_read_ops);
+      if ((read_end_ns - read_start_ns) >= 500000000ULL) {
+        logger->inc(l_blk_kernel_device_buffered_read_ge_500ms);
+      }
+    }
+  } else {
+    uint64_t read_lat_us = (read_end_ns - read_start_ns) / 1000ULL;
+    _record_io_lat(l_blk_kernel_device_read_lat_lt_1ms, read_lat_us);
+    if (logger) {
+      logger->inc(l_blk_kernel_device_read_lat_sum_us, read_lat_us);
+      logger->inc(l_blk_kernel_device_read_bytes, len);
+    }
+  }
   pbl->push_back(std::move(p));
 
   dout(40) << "data:\n"; 
@@ -1626,7 +1812,12 @@ int KernelDevice::direct_read_unaligned(uint64_t off, uint64_t len, char *buf)
   int r = 0;
 
   auto start1 = mono_clock::now();
-  r = ::pread(fd_directs[WRITE_LIFE_NOT_SET], p.c_str(), aligned_len, aligned_off);
+  uint64_t read_start_ns = mono_now_ns();
+  {
+    ScopedInflight inflight_guard(inflight_tracker, read_start_ns / 1000000ULL);
+    r = ::pread(fd_directs[WRITE_LIFE_NOT_SET], p.c_str(), aligned_len, aligned_off);
+  }
+  uint64_t read_end_ns = mono_now_ns();
   auto age = cct->_conf->bdev_debug_aio_log_age;
   if (mono_clock::now() - start1 >= make_timespan(age)) {
     derr << __func__ << " stalled read "
@@ -1638,12 +1829,23 @@ int KernelDevice::direct_read_unaligned(uint64_t off, uint64_t len, char *buf)
   }
 
   if (r < 0) {
+    if (logger) {
+      logger->inc(l_blk_kernel_device_io_errors);
+    }
     r = -errno;
     derr << __func__ << " 0x" << std::hex << off << "~" << len << std::dec
       << " error: " << cpp_strerror(r) << dendl;
     goto out;
   }
   ceph_assert((uint64_t)r == aligned_len);
+  {
+    uint64_t read_lat_us = (read_end_ns - read_start_ns) / 1000ULL;
+    _record_io_lat(l_blk_kernel_device_read_lat_lt_1ms, read_lat_us);
+    if (logger) {
+      logger->inc(l_blk_kernel_device_read_lat_sum_us, read_lat_us);
+      logger->inc(l_blk_kernel_device_read_bytes, aligned_len);
+    }
+  }
   memcpy(buf, p.c_str() + (off - aligned_off), len);
 
   dout(40) << __func__ << " data:\n";
@@ -1677,32 +1879,51 @@ int KernelDevice::read_random(uint64_t off, uint64_t len, char *buf,
   auto start1 = mono_clock::now();
   if (buffered) {
     //buffered read
-    auto off0 = off;
-    char *t = buf;
-    uint64_t left = len;
-    while (left > 0) {
-      r = ::pread(fd_buffereds[WRITE_LIFE_NOT_SET], t, left, off);
-      if (r < 0) {
-	r = -errno;
-        derr << __func__ << " 0x" << std::hex << off << "~" << left
-          << std::dec << " error: " << cpp_strerror(r) << dendl;
-	goto out;
+    uint64_t read_start_ns = mono_now_ns();
+    {
+      ScopedInflight inflight_guard(inflight_tracker, read_start_ns / 1000000ULL);
+      auto off0 = off;
+      char *t = buf;
+      uint64_t left = len;
+      while (left > 0) {
+        r = ::pread(fd_buffereds[WRITE_LIFE_NOT_SET], t, left, off);
+        if (r < 0) {
+          if (logger) {
+            logger->inc(l_blk_kernel_device_io_errors);
+          }
+          r = -errno;
+          derr << __func__ << " 0x" << std::hex << off << "~" << left
+            << std::dec << " error: " << cpp_strerror(r) << dendl;
+          goto out;
+        }
+        off += r;
+        t += r;
+        left -= r;
       }
-      off += r;
-      t += r;
-      left -= r;
-    }
-    if (mono_clock::now() - start1 >= make_timespan(age)) {
-      derr << __func__ << " stalled read "
-	   << " 0x" << std::hex << off0 << "~" << len << std::dec
-           << " (buffered) since " << start1 << ", timeout is "
-	   << age
-	   << "s" << dendl;
-      add_stalled_read_event();
+      uint64_t read_end_ns = mono_now_ns();
+      if (logger) {
+        logger->inc(l_blk_kernel_device_buffered_read_ops);
+        if ((read_end_ns - read_start_ns) >= 500000000ULL) {
+          logger->inc(l_blk_kernel_device_buffered_read_ge_500ms);
+        }
+      }
+      if (mono_clock::now() - start1 >= make_timespan(age)) {
+        derr << __func__ << " stalled read "
+             << " 0x" << std::hex << off0 << "~" << len << std::dec
+             << " (buffered) since " << start1 << ", timeout is "
+             << age
+             << "s" << dendl;
+        add_stalled_read_event();
+      }
     }
   } else {
     //direct and aligned read
-    r = ::pread(fd_directs[WRITE_LIFE_NOT_SET], buf, len, off);
+    uint64_t read_start_ns = mono_now_ns();
+    {
+      ScopedInflight inflight_guard(inflight_tracker, read_start_ns / 1000000ULL);
+      r = ::pread(fd_directs[WRITE_LIFE_NOT_SET], buf, len, off);
+    }
+    uint64_t read_end_ns = mono_now_ns();
     if (mono_clock::now() - start1 >= make_timespan(age)) {
       derr << __func__ << " stalled read "
 	   << " 0x" << std::hex << off << "~" << len << std::dec
@@ -1712,6 +1933,9 @@ int KernelDevice::read_random(uint64_t off, uint64_t len, char *buf,
       add_stalled_read_event();
     }
     if (r < 0) {
+      if (logger) {
+        logger->inc(l_blk_kernel_device_io_errors);
+      }
       r = -errno;
       derr << __func__ << " direct_aligned_read" << " 0x" << std::hex
 	   << off << "~" << std::left << std::dec << " error: " << cpp_strerror(r)
@@ -1719,6 +1943,12 @@ int KernelDevice::read_random(uint64_t off, uint64_t len, char *buf,
       goto out;
     }
     ceph_assert((uint64_t)r == len);
+    uint64_t read_lat_us = (read_end_ns - read_start_ns) / 1000ULL;
+    _record_io_lat(l_blk_kernel_device_read_lat_lt_1ms, read_lat_us);
+    if (logger) {
+      logger->inc(l_blk_kernel_device_read_lat_sum_us, read_lat_us);
+      logger->inc(l_blk_kernel_device_read_bytes, len);
+    }
   }
 
   dout(40) << __func__ << " data:\n";

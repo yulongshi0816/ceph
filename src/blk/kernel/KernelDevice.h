@@ -25,6 +25,7 @@
 #include "include/utime.h"
 
 #include "aio/aio.h"
+#include "InflightTracker.h"
 #include "BlockDevice.h"
 #include "extblkdev/ExtBlkDevPlugin.h"
 
@@ -34,6 +35,51 @@ enum {
   l_blk_kernel_device_first = 1000,
   l_blk_kernel_device_discard_op,
   l_blk_kernel_discard_threads,
+  // 10-bucket direct read latency histogram
+  l_blk_kernel_device_read_lat_lt_1ms,
+  l_blk_kernel_device_read_lat_lt_2ms,
+  l_blk_kernel_device_read_lat_lt_5ms,
+  l_blk_kernel_device_read_lat_lt_10ms,
+  l_blk_kernel_device_read_lat_lt_20ms,
+  l_blk_kernel_device_read_lat_lt_50ms,
+  l_blk_kernel_device_read_lat_lt_100ms,
+  l_blk_kernel_device_read_lat_lt_200ms,
+  l_blk_kernel_device_read_lat_lt_500ms,
+  l_blk_kernel_device_read_lat_ge_500ms,
+  // 10-bucket write latency histogram
+  l_blk_kernel_device_write_lat_lt_1ms,
+  l_blk_kernel_device_write_lat_lt_2ms,
+  l_blk_kernel_device_write_lat_lt_5ms,
+  l_blk_kernel_device_write_lat_lt_10ms,
+  l_blk_kernel_device_write_lat_lt_20ms,
+  l_blk_kernel_device_write_lat_lt_50ms,
+  l_blk_kernel_device_write_lat_lt_100ms,
+  l_blk_kernel_device_write_lat_lt_200ms,
+  l_blk_kernel_device_write_lat_lt_500ms,
+  l_blk_kernel_device_write_lat_ge_500ms,
+  // 10-bucket flush latency histogram
+  l_blk_kernel_device_flush_lat_lt_1ms,
+  l_blk_kernel_device_flush_lat_lt_2ms,
+  l_blk_kernel_device_flush_lat_lt_5ms,
+  l_blk_kernel_device_flush_lat_lt_10ms,
+  l_blk_kernel_device_flush_lat_lt_20ms,
+  l_blk_kernel_device_flush_lat_lt_50ms,
+  l_blk_kernel_device_flush_lat_lt_100ms,
+  l_blk_kernel_device_flush_lat_lt_200ms,
+  l_blk_kernel_device_flush_lat_lt_500ms,
+  l_blk_kernel_device_flush_lat_ge_500ms,
+  // auxiliary counters
+  l_blk_kernel_device_read_lat_sum_us,
+  l_blk_kernel_device_write_lat_sum_us,
+  l_blk_kernel_device_flush_lat_sum_us,
+  l_blk_kernel_device_read_bytes,
+  l_blk_kernel_device_write_bytes,
+  l_blk_kernel_device_buffered_read_ops,
+  l_blk_kernel_device_buffered_read_ge_500ms,
+  l_blk_kernel_device_inflight,
+  l_blk_kernel_device_oldest_inflight_ms,
+  l_blk_kernel_device_stall_ms_total,
+  l_blk_kernel_device_io_errors,
   l_blk_kernel_device_last,
 };
 
@@ -69,6 +115,25 @@ private:
   ceph::condition_variable discard_cond;
   int discard_running = 0;
   interval_set<uint64_t> discard_queued;
+
+  InflightTracker inflight_tracker;
+  uint64_t last_inflight_poll_ms = 0;
+
+  static inline int _lat_us_to_bucket(uint64_t lat_us) {
+    if (lat_us < 1000) return 0;
+    if (lat_us < 2000) return 1;
+    if (lat_us < 5000) return 2;
+    if (lat_us < 10000) return 3;
+    if (lat_us < 20000) return 4;
+    if (lat_us < 50000) return 5;
+    if (lat_us < 100000) return 6;
+    if (lat_us < 200000) return 7;
+    if (lat_us < 500000) return 8;
+    return 9;
+  }
+
+  void _record_io_lat(int base_counter, uint64_t lat_us) const;
+  void _update_inflight_stats(uint64_t now_ms);
 
   struct AioCompletionThread : public Thread {
     KernelDevice *bdev;

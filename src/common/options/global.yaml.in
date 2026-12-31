@@ -4466,6 +4466,13 @@ options:
   level: advanced
   default: 250
   with_legacy: true
+- name: bdev_io_stall_threshold_ms
+  type: uint
+  level: advanced
+  desc: Threshold in milliseconds for an in-flight IO to be counted toward stall_ms_total (0 = auto, 3000ms for rotational, 500ms for non-rotational)
+  default: 0
+  flags:
+  - runtime
 - name: bdev_aio_max_queue_depth
   type: int
   level: advanced

@@ -12,9 +12,13 @@
 #include "include/scope_guard.h"
 #include "include/stringify.h"
 #include "common/errno.h"
+#include "common/Formatter.h"
+#include "common/ceph_json.h"
+#include "common/perf_counters_collection.h"
 
 #include "libaio_probe.h"
 #include "blk/BlockDevice.h"
+#include "blk/kernel/InflightTracker.h"
 
 using namespace std;
 
@@ -324,6 +328,170 @@ TEST(KernelDevice, SortIo) {
       ASSERT_EQ(written, bl.to_str());
     }
   }
+}
+
+TEST(KernelDevice, LatencyHistograms) {
+  constexpr uint64_t block = 4096;
+  TempBdev bdev{ block * 8 };
+
+  std::unique_ptr<BlockDevice> b(
+    BlockDevice::create(g_ceph_context, bdev.path, NULL, NULL,
+      [](void* handle, void* aio) {}, NULL, "lattest"));
+  ASSERT_EQ(0, b->open(bdev.path));
+  auto cleanup = make_scope_guard([&] { b->close(); });
+
+  auto get_section = [&]() {
+    JSONFormatter f(false);
+    g_ceph_context->get_perfcounters_collection()->dump_formatted(
+      &f, false, select_labeled_t::unlabeled, "blk-kernel-device-lattest");
+    std::stringstream ss;
+    f.flush(ss);
+    std::string raw = ss.str();
+    if (raw.empty() || raw.front() != '{') {
+      raw = "{" + raw + "}";
+    }
+    JSONParser p;
+    EXPECT_TRUE(p.parse(raw.c_str(), raw.size())) << "raw=" << raw;
+    JSONObj *sec = p.find_obj("blk-kernel-device-lattest");
+    EXPECT_NE(nullptr, sec);
+    std::map<std::string, uint64_t> vals;
+    if (sec) {
+      for (auto it = sec->find_first(); !it.end(); ++it) {
+        uint64_t v = 0;
+        if (JSONDecoder::decode_json((*it)->get_name().c_str(), v, sec)) {
+          vals[(*it)->get_name()] = v;
+        }
+      }
+    }
+    return vals;
+  };
+
+  auto sum_buckets = [](const std::map<std::string, uint64_t>& m,
+                        const std::string& prefix) {
+    uint64_t total = 0;
+    for (const char* sfx : {"lt_1ms", "lt_2ms", "lt_5ms", "lt_10ms",
+                            "lt_20ms", "lt_50ms", "lt_100ms",
+                            "lt_200ms", "lt_500ms", "ge_500ms"}) {
+      auto it = m.find(prefix + sfx);
+      if (it != m.end()) {
+        total += it->second;
+      }
+    }
+    return total;
+  };
+
+  // 1. Sync write + flush
+  bufferlist wbl;
+  wbl.append(string(block, 'x'));
+  ASSERT_EQ(0, b->write(0, wbl, false));
+  ASSERT_EQ(0, b->flush());
+
+  // 2. Async write + async direct read
+  {
+    IOContext ioc(g_ceph_context, NULL);
+    bufferlist awbl;
+    awbl.append(string(block, 'y'));
+    ASSERT_EQ(0, b->aio_write(block, awbl, &ioc, false));
+    b->aio_submit(&ioc);
+    ioc.aio_wait();
+  }
+  {
+    IOContext ioc(g_ceph_context, NULL);
+    bufferlist arbl;
+    ASSERT_EQ(0, b->aio_read(block, block, &arbl, &ioc));
+    b->aio_submit(&ioc);
+    ioc.aio_wait();
+    ASSERT_EQ(string(block, 'y'), arbl.to_str());
+  }
+
+  // 3. Direct sync read
+  {
+    IOContext ioc(g_ceph_context, NULL);
+    bufferlist rbl;
+    ASSERT_EQ(0, b->read(0, block, &rbl, &ioc, false));
+    ASSERT_EQ(string(block, 'x'), rbl.to_str());
+  }
+
+  auto before_buf = get_section();
+  const uint64_t direct_reads_before = sum_buckets(before_buf, "read_lat_");
+  const uint64_t read_bytes_before = before_buf["read_bytes"];
+  const uint64_t writes_before = sum_buckets(before_buf, "write_lat_");
+  const uint64_t flushes_before = sum_buckets(before_buf, "flush_lat_");
+
+  ASSERT_GE(direct_reads_before, 2u);
+  ASSERT_EQ(read_bytes_before, direct_reads_before * block);
+  ASSERT_GE(writes_before, 2u);
+  ASSERT_GE(before_buf["write_bytes"], 2 * block);
+  ASSERT_GE(flushes_before, 1u);
+  ASSERT_TRUE(before_buf.count("read_lat_sum_us"));
+  ASSERT_TRUE(before_buf.count("write_lat_sum_us"));
+  ASSERT_TRUE(before_buf.count("flush_lat_sum_us"));
+  ASSERT_EQ(0u, before_buf["buffered_read_ops"]);
+  ASSERT_EQ(0u, before_buf["io_errors"]);
+
+  // 4. Buffered reads must NOT pollute direct read histogram or read_bytes
+  {
+    IOContext ioc(g_ceph_context, NULL);
+    bufferlist rbl;
+    ASSERT_EQ(0, b->read(0, block, &rbl, &ioc, true));
+    char buf[block];
+    ASSERT_EQ(0, b->read_random(0, block, buf, true));
+  }
+
+  auto after_buf = get_section();
+  ASSERT_EQ(direct_reads_before, sum_buckets(after_buf, "read_lat_"));
+  ASSERT_EQ(read_bytes_before, after_buf["read_bytes"]);
+  ASSERT_EQ(2u, after_buf["buffered_read_ops"]);
+  ASSERT_EQ(0u, after_buf["buffered_read_ge_500ms"]);
+
+  // Wait up to 2s for _aio_thread to refresh the inflight gauge back to 0.
+  for (int i = 0; i < 40 && after_buf["inflight"] != 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    after_buf = get_section();
+  }
+  ASSERT_EQ(0u, after_buf["inflight"]);
+}
+
+TEST(InflightTracker, OldestAgeAndWraparound) {
+  InflightTracker t;
+  ASSERT_EQ(0u, t.count());
+  ASSERT_EQ(0u, t.oldest_age_ms(1000));
+
+  // Start an IO at t=1000ms (tick 10, slot 10)
+  uint32_t s1 = t.begin(1000);
+  ASSERT_EQ(1u, t.count());
+  ASSERT_EQ(0u, t.oldest_age_ms(1050));
+  ASSERT_EQ(500u, t.oldest_age_ms(1500));
+
+  // Start a newer IO at t=2000ms (tick 20, slot 20)
+  uint32_t s2 = t.begin(2000);
+  ASSERT_EQ(2u, t.count());
+  ASSERT_EQ(1500u, t.oldest_age_ms(2500));
+
+  // Wrap around the entire 256-slot ring (25.6s = 25600ms):
+  // t=26600ms lands on tick 266 -> SAME slot 10 as s1!
+  // s1's older tick (10) MUST be preserved until s1 completes.
+  uint32_t s3 = t.begin(26600);
+  ASSERT_EQ(s1, s3);
+  ASSERT_EQ(3u, t.count());
+  ASSERT_EQ(26000u, t.oldest_age_ms(27000));
+
+  // Complete s2 and s3; s1 is still stuck in slot 10
+  t.end(s2);
+  t.end(s3);
+  ASSERT_EQ(1u, t.count());
+  ASSERT_EQ(29000u, t.oldest_age_ms(30000));
+
+  // Complete s1; tracker becomes empty and resets cleanly
+  t.end(s1);
+  ASSERT_EQ(0u, t.count());
+  ASSERT_EQ(0u, t.oldest_age_ms(31000));
+
+  // New IO on slot 10 now records the fresh tick (512 -> 51200ms)
+  uint32_t s4 = t.begin(51200);
+  ASSERT_EQ(500u, t.oldest_age_ms(51700));
+  t.end(s4);
+  ASSERT_EQ(0u, t.count());
 }
 #endif
 

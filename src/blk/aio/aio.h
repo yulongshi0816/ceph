@@ -33,6 +33,9 @@ struct aio_t {
   boost::container::small_vector<iovec,4> iov;
   uint64_t offset, length;
   long rval;
+  uint64_t submit_ns = 0;
+  uint32_t inflight_slot = 0;
+  bool is_read = false;
   ceph::buffer::list bl;  ///< write payload (so that it remains stable for duration)
 
   boost::intrusive::list_member_hook<> queue_item;
@@ -43,6 +46,7 @@ struct aio_t {
   void pwritev(uint64_t _offset, uint64_t len) {
     offset = _offset;
     length = len;
+    is_read = false;
 #if defined(HAVE_LIBAIO)
     io_prep_pwritev(&iocb, fd, &iov[0], iov.size(), offset);
 #elif defined(HAVE_POSIXAIO)
@@ -60,6 +64,7 @@ struct aio_t {
   void preadv(uint64_t _offset, uint64_t len) {
     offset = _offset;
     length = len;
+    is_read = true;
 #if defined(HAVE_LIBAIO)
     io_prep_preadv(&iocb, fd, &iov[0], iov.size(), offset);
 #elif defined(HAVE_POSIXAIO)
