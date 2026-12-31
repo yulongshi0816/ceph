@@ -5,6 +5,7 @@ usr/share/ceph/mgr/orchestrator
 usr/share/ceph/mgr/pg_autoscaler
 usr/share/ceph/mgr/progress
 usr/share/ceph/mgr/rbd_support
+usr/share/ceph/mgr/slowdisk
 usr/share/ceph/mgr/status
 usr/share/ceph/mgr/telemetry
 usr/share/ceph/mgr/volumes

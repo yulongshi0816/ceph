@@ -45,5 +45,6 @@ each Monitor host. :ref:`cephadm` deploys two Manager daemons by default.
     NVMe-oF module <nvmeof>
     SMB module <smb>
     Secrets module <ceph_secrets>
+    Slow Disk module <slowdisk>
     Progress Module <progress>
     CLI API Commands module <cli_api>

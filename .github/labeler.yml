@@ -137,6 +137,7 @@ core:
   - src/pybind/mgr/osd_support/**
   - src/pybind/mgr/pg_autoscaler/**
   - src/pybind/mgr/progress/**
+  - src/pybind/mgr/slowdisk/**
   - src/ceph_osd.cc
   - src/ceph_mon.cc
   - src/blk/**

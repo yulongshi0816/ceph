@@ -1496,6 +1496,49 @@ originally set the stored life expectancy will probably undo your change by
 setting it again, and a change to the stored value does not affect the actual
 health of the hardware device.
 
+.. _health-check-osd-slow-disk:
+
+OSD_SLOW_DISK
+_____________
+
+One or more drives are much slower than comparable drives in the cluster, or have
+IO that does not complete. This alert is raised by the :doc:`/mgr/slowdisk`.
+
+To see the drives, the OSDs that use them and the measured latencies, run the
+following command:
+
+.. prompt:: bash #
+
+   ceph health detail
+
+Check the drive (SMART data, kernel log) and its cabling. If the drive is
+faulty, replace it. The alert clears when the drive has been normal for
+:confval:`mgr/slowdisk/recover_windows` windows. To clear it at once, for example after a
+repair, run ``ceph slowdisk clear <osd-id>``.
+
+.. _health-check-osd-slow-host:
+
+OSD_SLOW_HOST
+_____________
+
+At least half of the drives of one type in a host are slow at the same time. The
+cause is probably something that they share, such as a controller, a backplane or
+power management, rather than the drives.
+
+.. _health-check-osd-bad-disk:
+
+OSD_BAD_DISK
+____________
+
+The kernel returned IO errors for a drive at least
+:confval:`mgr/slowdisk/bad_disk_io_error_threshold` times, or a single IO error of the
+drive crashed an OSD. The Manager learns of such a crash only from its report, so
+``ceph-crash`` must run on the OSD's host (see :doc:`/mgr/crash`). It may take
+ten minutes until the report is posted.
+
+Replace the drive. The alert clears after
+:confval:`mgr/slowdisk/bad_disk_clear_hours` hours without a new error.
+
 DEVICE_HEALTH_IN_USE
 ____________________
 

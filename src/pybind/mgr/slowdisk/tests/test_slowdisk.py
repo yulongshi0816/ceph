@@ -1,11 +1,14 @@
 """Unit tests for slowdisk detector engine and state machine."""
 
-import pytest
+import bisect
+import random
 
 from slowdisk.detector import (
+    BUCKET_SUFFIXES,
     ClusterGuardContext,
     DetectorConfig,
     InstanceSample,
+    LatencyHistory,
     STATE_BAD_DISK,
     STATE_CONFIRMED,
     STATE_EVICTED,
@@ -14,482 +17,747 @@ from slowdisk.detector import (
     STATE_SUSPECT,
     SlowDiskDetector,
     estimate_percentile_ms,
-    parse_device_model,
     resolve_device_mapping,
 )
 
-
-def make_sample(
-    osd_id: int,
-    hostname: str = 'node1',
-    physical_dev: str = '',
-    role: str = 'bluestore',
-    media_type: str = 'nvme',
-    model: str = 'SAMSUNG_PM9A3',
-    read_buckets=(0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    write_buckets=(0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    flush_buckets=(0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-    read_bytes: int = 0,
-    write_bytes: int = 0,
-    buffered_read_ge_500ms: int = 0,
-    inflight: int = 0,
-    oldest_inflight_ms: int = 0,
-    stall_ms_total: int = 0,
-    io_errors: int = 0,
-    device_id: str = '',
-    read_lat_sum_us: int = 0,
-    write_lat_sum_us: int = 0,
-    flush_lat_sum_us: int = 0,
-) -> InstanceSample:
-    return InstanceSample(
-        osd_id=osd_id,
-        role=role,
-        hostname=hostname,
-        physical_dev=physical_dev or f'nvme{osd_id}n1',
-        media_type=media_type,
-        model=model,
-        device_id=device_id,
-        read_buckets=tuple(read_buckets),
-        write_buckets=tuple(write_buckets),
-        flush_buckets=tuple(flush_buckets),
-        read_bytes=read_bytes,
-        write_bytes=write_bytes,
-        read_lat_sum_us=read_lat_sum_us,
-        write_lat_sum_us=write_lat_sum_us,
-        flush_lat_sum_us=flush_lat_sum_us,
-        buffered_read_ops=0,
-        buffered_read_ge_500ms=buffered_read_ge_500ms,
-        inflight=inflight,
-        oldest_inflight_ms=oldest_inflight_ms,
-        stall_ms_total=stall_ms_total,
-        io_errors=io_errors,
-    )
+EDGES_MS = [1, 2, 5, 10, 20, 50, 100, 200, 500]
+KB4 = 4096
+MB4 = 4 << 20
 
 
-def default_guard(n_osds: int = 20, **overrides) -> ClusterGuardContext:
-    kwargs = dict(
-        total_osds=n_osds,
-        noout_global=False,
-        noout_osds=set(),
-        has_unhealthy_pgs=False,
-        osd_primary_affinities={i: 1.0 for i in range(n_osds)},
-        projected_used_ratio_without_osd={i: 0.4 for i in range(n_osds)},
-    )
-    kwargs.update(overrides)
-    return ClusterGuardContext(**kwargs)
+class Disk:
+    def __init__(self, host, dev, osds, media='hdd', model='ST8000', role='bluestore'):
+        self.host, self.dev, self.osds = host, dev, osds
+        self.media, self.model, self.role = media, model, role
+        self.key = f'{host}:{dev}'
+        self.zero()
+
+    def zero(self):
+        n = len(BUCKET_SUFFIXES)
+        self.b = {op: [0] * n for op in ('read', 'write', 'flush')}
+        self.us = dict.fromkeys(self.b, 0)
+        self.bytes = dict.fromkeys(self.b, 0)
+        self.err = self.stall = self.oldest = self.buf_slow = 0
+
+    def io(self, op, count, ms, size=KB4):
+        self.b[op][bisect.bisect_right(EDGES_MS, ms)] += count
+        self.us[op] += int(count * ms * 1000)
+        self.bytes[op] += count * size
+
+    def samples(self, down, up_from):
+        # the first OSD that is up carries the counters of the disk
+        live = [o for o in self.osds if o not in down]
+        zero = [0] * len(BUCKET_SUFFIXES)
+        out = []
+        for i, osd in enumerate(live):
+            mine = i == 0
+            out.append(InstanceSample(
+                osd_id=osd, role=self.role, hostname=self.host, physical_dev=self.dev,
+                media_type=self.media, model=self.model,
+                read_buckets=tuple(self.b['read'] if mine else zero),
+                write_buckets=tuple(self.b['write'] if mine else zero),
+                flush_buckets=tuple(self.b['flush'] if mine else zero),
+                read_bytes=self.bytes['read'] if mine else 0,
+                write_bytes=self.bytes['write'] if mine else 0,
+                read_lat_sum_us=self.us['read'] if mine else 0,
+                write_lat_sum_us=self.us['write'] if mine else 0,
+                flush_lat_sum_us=self.us['flush'] if mine else 0,
+                buffered_read_ops=0, buffered_read_ge_500ms=self.buf_slow if mine else 0,
+                inflight=1 if mine and self.oldest else 0,
+                oldest_inflight_ms=self.oldest if mine else 0,
+                stall_ms_total=self.stall if mine else 0,
+                io_errors=self.err if mine else 0,
+                up_from=up_from.get(osd, 1)))
+        return out
+
+
+class Cluster:
+    """Feeds synthetic windows to the detector and applies its actions."""
+
+    def __init__(self, disks, **cfg):
+        self.disks = disks
+        self.det = SlowDiskDetector(DetectorConfig(**cfg))
+        self.now = 1e6
+        self.down, self.out, self.busy = set(), set(), set()
+        self.up_from = {}
+        self.aff = {o: 1.0 for d in disks for o in d.osds}
+        self.guard = {}
+        self.fail = False
+        self.log = []
+        self.slow_now = {}
+        self.sample()
+
+    def disk_osds(self):
+        out = {}
+        for d in self.disks:
+            out.setdefault(d.key, set()).update(d.osds)
+        return out
+
+    def ctx(self):
+        args = dict(
+            total_osds=len(self.aff), noout=False, noout_osds=set(), has_unhealthy_pgs=False,
+            osd_primary_affinities=dict(self.aff),
+            projected_used_ratio_without_osd={o: 0.4 for o in self.aff},
+            in_osds=set(self.aff) - self.out)
+        args.update(self.guard)
+        return ClusterGuardContext(**args)
+
+    def apply(self, actions):
+        for a in actions:
+            self.log.append((a.action, a.osd_id, a.value))
+            if not self.fail:
+                if a.action == 'mark_out':
+                    self.out.add(a.osd_id)
+                else:
+                    self.aff[a.osd_id] = a.value
+            self.det.action_done(a, not self.fail)
+
+    def sample(self, step=60.0):
+        self.now += step
+        self.apply(self.det.reconcile(self.ctx(), self.disk_osds(), set()))
+        s = [x for d in self.disks for x in d.samples(self.down | self.out, self.up_from)]
+        disks = self.det.aggregate_window(s, self.busy, self.now, self.disk_osds())
+        self.evals, self.slow_now = self.det.evaluate_window(disks, self.now)
+        self.apply(self.det.step_state_machine(self.evals, self.ctx(), self.now))
+
+    def run(self, windows, load, step=60.0):
+        """load(i, disk) does the IO of one window."""
+        for _ in range(windows):
+            for i, d in enumerate(self.disks):
+                load(i, d)
+            self.sample(step)
+
+    def state(self, i):
+        st = self.det.states.get(self.disks[i].key)
+        return st.state if st else None
+
+    def alerts(self):
+        return [k for k, s in self.det.states.items()
+                if s.state not in (STATE_HEALTHY, STATE_SUSPECT)]
+
+
+def hdds(n=12, per_host=4):
+    return [Disk(f'h{i // per_host}', f'sd{i}', [i]) for i in range(n)]
+
+
+def reads(ms, slow=None, slow_ms=0.0, count=600):
+    rnd = random.Random(1)
+
+    def load(i, d):
+        d.io('read', count, (slow_ms if i == slow else ms) * rnd.uniform(0.8, 1.25))
+    return load
+
+
+# -- mapping and metrics
 
 
 def test_resolve_device_mapping_rules():
-    # No dedicated DB: db and slow both map to main block device
-    meta_no_db = {
+    meta = {
         'bluestore_bdev_devices': 'sda',
         'bluestore_bdev_type': 'hdd',
         'device_ids': 'sda=ST8000NM000A_WSD123',
     }
-    assert resolve_device_mapping('bluestore', meta_no_db) == ('sda', 'hdd', 'ST8000NM000A', 'ST8000NM000A_WSD123')
-    assert resolve_device_mapping('db', meta_no_db) == ('sda', 'hdd', 'ST8000NM000A', 'ST8000NM000A_WSD123')
-    assert resolve_device_mapping('slow', meta_no_db) == ('sda', 'hdd', 'ST8000NM000A', 'ST8000NM000A_WSD123')
+    for role in ('bluestore', 'db', 'slow'):
+        assert resolve_device_mapping(role, meta) == (
+            'sda', 'hdd', 'ST8000NM000A', 'ST8000NM000A_WSD123')
 
-    # Dedicated NVMe DB on HDD OSD: DB gets nvme media_type, slow still maps to sda
-    meta_hybrid = {
-        'bluestore_bdev_devices': 'sda',
-        'bluestore_bdev_type': 'hdd',
+    meta.update({
         'bluefs_db_devices': 'nvme0n1',
         'bluefs_db_type': 'ssd',
         'device_ids': 'sda=ST8000NM000A_WSD1,nvme0n1=SAMSUNG_PM9A3_S64H1',
-    }
-    assert resolve_device_mapping('db', meta_hybrid) == ('nvme0n1', 'nvme', 'SAMSUNG_PM9A3', 'SAMSUNG_PM9A3_S64H1')
-    assert resolve_device_mapping('slow', meta_hybrid) == ('sda', 'hdd', 'ST8000NM000A', 'ST8000NM000A_WSD1')
-    assert parse_device_model(meta_hybrid['device_ids'], 'nvme0n1') == 'SAMSUNG_PM9A3'
+    })
+    assert resolve_device_mapping('db', meta) == (
+        'nvme0n1', 'nvme', 'SAMSUNG_PM9A3', 'SAMSUNG_PM9A3_S64H1')
+    assert resolve_device_mapping('slow', meta)[0] == 'sda'
+
+    # Linux reports bcache as non-rotational
+    meta = {'bluestore_bdev_devices': 'bcache0', 'bluestore_bdev_type': 'ssd'}
+    assert resolve_device_mapping('bluestore', meta)[:2] == ('bcache0', 'bcache')
 
 
-def test_stalled_disk_detected_with_zero_completed_ios():
-    cfg = DetectorConfig(stall_confirm_windows=2, min_samples=30)
-    det = SlowDiskDetector(cfg)
-    guard = default_guard(6)
-
-    # Baseline snapshot
-    det.aggregate_window([make_sample(i, hostname=f'h{i}') for i in range(6)], set())
-
-    # 2 windows where osd.0 completes 0 IOs but has 1 IO stuck for 2000ms
-    for _ in range(2):
-        samples = [
-            make_sample(0, hostname='h0', inflight=1, oldest_inflight_ms=2000, stall_ms_total=6000)
-        ] + [
-            make_sample(i, hostname=f'h{i}', read_buckets=(100, 0, 0, 0, 0, 0, 0, 0, 0, 0), read_bytes=409600)
-            for i in range(1, 6)
-        ]
-        disks = det.aggregate_window(samples, set())
-        evals, _ = det.evaluate_window(disks)
-        det.step_state_machine(evals, guard)
-
-    assert det.states['h0:nvme0n1'].state == STATE_CONFIRMED
+def test_estimate_percentile():
+    assert estimate_percentile_ms([0] * 10) is None
+    assert estimate_percentile_ms([100] + [0] * 9) <= 1.0
+    assert 200 < estimate_percentile_ms([90, 0, 0, 0, 0, 0, 0, 0, 10, 0]) < 500
 
 
-def test_tail_500ms_requires_min_slow_ios():
-    cfg = DetectorConfig(min_samples=30, min_slow_ios=5)
-    det = SlowDiskDetector(cfg)
-
-    # Baseline
-    det.aggregate_window([make_sample(i, hostname=f'h{i}') for i in range(5)], set())
-
-    # osd.0 has 30 IOs with 1 IO >= 500ms (3.3% > 1% floor, but < 5 slow IOs -> must NOT flag)
-    s1 = [
-        make_sample(0, hostname='h0', read_buckets=(29, 0, 0, 0, 0, 0, 0, 0, 0, 1), read_bytes=30 * 4096)
-    ] + [
-        make_sample(i, hostname=f'h{i}', read_buckets=(100, 0, 0, 0, 0, 0, 0, 0, 0, 0), read_bytes=100 * 4096)
-        for i in range(1, 5)
-    ]
-    disks = det.aggregate_window(s1, set())
-    evals, _ = det.evaluate_window(disks)
-    e0 = next(e for e in evals if e.disk_key == 'h0:nvme0n1')
-    assert not e0.anomaly
-
-    # Now 6 slow IOs out of 300 (2% > 1% floor and >= 5 slow IOs -> MUST flag even though p95 < 1ms!)
-    s2 = [
-        make_sample(0, hostname='h0', read_buckets=(323, 0, 0, 0, 0, 0, 0, 0, 0, 7), read_bytes=330 * 4096)
-    ] + [
-        make_sample(i, hostname=f'h{i}', read_buckets=(400, 0, 0, 0, 0, 0, 0, 0, 0, 0), read_bytes=400 * 4096)
-        for i in range(1, 5)
-    ]
-    disks2 = det.aggregate_window(s2, set())
-    evals2, _ = det.evaluate_window(disks2)
-    e0_2 = next(e for e in evals2 if e.disk_key == 'h0:nvme0n1')
-    assert e0_2.anomaly
-    assert any('ge500ms' in r for r in e0_2.reasons)
+# -- a slow disk is found, and only that one
 
 
-def test_shared_db_disk_merged_and_warn_only():
-    cfg = DetectorConfig(mode='deprioritize', confirm_hits=2, confirm_window=3)
-    det = SlowDiskDetector(cfg)
-    guard = default_guard(10)
-
-    # 3 OSDs on node1 share the SAME physical DB disk nvme0n1; 4 other OSDs have healthy nvme DBs
-    def build_samples(step: int):
-        res = []
-        for oid in (0, 1, 2):
-            res.append(make_sample(
-                oid, hostname='node1', physical_dev='nvme0n1', role='db',
-                flush_buckets=(0, 0, 0, 0, 0, 0, 0, 100 * step, 0, 0),
-            ))
-        for oid in range(3, 8):
-            res.append(make_sample(
-                oid, hostname=f'node{oid}', physical_dev=f'nvme{oid}n1', role='db',
-                flush_buckets=(100 * step, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-            ))
-        return res
-
-    det.aggregate_window(build_samples(0), set())
-    all_actions = []
-    for step in (1, 2):
-        disks = det.aggregate_window(build_samples(step), set())
-        evals, slow_hosts = det.evaluate_window(disks)
-        # Shared DB disk is only 1 physical disk on node1 -> must NOT be flagged as slow host
-        assert 'node1' not in slow_hosts
-        all_actions.extend(det.step_state_machine(evals, guard))
-
-    st = det.states['node1:nvme0n1']
-    assert st.state == STATE_CONFIRMED
-    assert st.osd_ids == [0, 1, 2]
-    # Shared DB disk must NEVER be deprioritized or evicted
-    assert all_actions == []
+def test_slow_disk_confirmed_and_cleared():
+    c = Cluster(hdds())
+    c.run(10, reads(12))
+    assert not c.alerts()
+    c.run(4, reads(12, slow=3, slow_ms=90))
+    assert c.state(3) == STATE_SUSPECT
+    c.run(1, reads(12, slow=3, slow_ms=90))
+    assert c.alerts() == ['h0:sd3'] and c.log == []
+    c.run(14, reads(12))
+    assert c.state(3) == STATE_CONFIRMED
+    c.run(1, reads(12))
+    assert c.state(3) == STATE_HEALTHY
 
 
-def test_sliding_window_gradual_recovery_and_evict_guardrails():
-    cfg = DetectorConfig(
-        mode='evict',
-        confirm_hits=5,
-        confirm_window=8,
-        recover_windows=2,
-        evict_after_windows=2,
-        max_evict_osds=1,
-    )
-    det = SlowDiskDetector(cfg)
-    guard = default_guard(20)
-
-    c_bad_slow = 0
-    c_bad_fast = 0
-    c_good = 0
-    det.aggregate_window([make_sample(i, hostname=f'h{i}') for i in range(6)], set())
-
-    def step(bad_is_slow: bool, g=guard, bg_busy=None):
-        nonlocal c_bad_slow, c_bad_fast, c_good
-        c_good += 100
-        if bad_is_slow:
-            c_bad_slow += 100
-        else:
-            c_bad_fast += 100
-        bad_w = (c_bad_fast, 0, 0, 0, 0, 0, 0, c_bad_slow, 0, 0)
-        samples = [
-            make_sample(0, hostname='h0', write_buckets=bad_w, write_bytes=c_good * 4096)
-        ] + [
-            make_sample(i, hostname=f'h{i}', write_buckets=(c_good, 0, 0, 0, 0, 0, 0, 0, 0, 0), write_bytes=c_good * 4096)
-            for i in range(1, 6)
-        ]
-        disks = det.aggregate_window(samples, bg_busy or set())
-        evals, _ = det.evaluate_window(disks)
-        return det.step_state_machine(evals, g)
-
-    # Intermittent: 5 slow out of 6 windows -> triggers CONFIRMED -> MITIGATED (affinity=0)
-    actions = []
-    for is_slow in (True, True, False, True, True, True):
-        actions.extend(step(is_slow))
-    assert det.states['h0:nvme0n1'].state == STATE_MITIGATED
-    assert any(a.action == 'set_affinity' and a.osd_id == 0 and a.value == 0.0 for a in actions)
-
-    # Blocked by noout guardrail even after evict_after_windows
-    noout_guard = default_guard(20, noout_global=True)
-    assert step(True, g=noout_guard) == []
-    assert step(True, g=noout_guard) == []
-    assert det.states['h0:nvme0n1'].state == STATE_MITIGATED
-
-    # Blocked by unhealthy PGs
-    unhealthy_guard = default_guard(20, has_unhealthy_pgs=True)
-    assert step(True, g=unhealthy_guard) == []
-    assert det.states['h0:nvme0n1'].state == STATE_MITIGATED
-
-    # Allowed when cluster healthy and noout is false
-    evict_actions = step(True, g=guard)
-    assert any(a.action == 'mark_out' and a.osd_id == 0 for a in evict_actions)
-    assert det.states['h0:nvme0n1'].state == STATE_EVICTED
+def test_works_right_after_a_mgr_start():
+    c = Cluster(hdds())
+    c.run(5, reads(12, slow=3, slow_ms=90))
+    assert c.alerts() == ['h0:sd3']
 
 
-def test_bcache_device_classified_separately_from_ssd():
-    meta_bcache = {
-        'bluestore_bdev_devices': 'bcache0',
-        'bluestore_bdev_type': 'ssd',  # Linux reports bcache as non-rotational
-        'device_ids': '',
-    }
-    dev, media, _, _ = resolve_device_mapping('bluestore', meta_bcache)
-    assert dev == 'bcache0'
-    assert media == 'bcache'
-
-    # 35ms latency on bcache (below 50ms bcache floor) must NOT false-positive
-    # even alongside fast pure SSDs (<1ms).
-    det = SlowDiskDetector(DetectorConfig())
-    det.aggregate_window(
-        [make_sample(0, hostname='h0', physical_dev='bcache0', media_type='bcache', model='')]
-        + [make_sample(i, hostname=f'h{i}', physical_dev=f'sd{chr(97+i)}', media_type='ssd', model='INTEL_SSD') for i in range(1, 5)],
-        set(),
-    )
-    disks = det.aggregate_window(
-        [make_sample(0, hostname='h0', physical_dev='bcache0', media_type='bcache', model='',
-                     read_buckets=(0, 0, 0, 0, 0, 100, 0, 0, 0, 0), read_bytes=100 * 4096)]
-        + [make_sample(i, hostname=f'h{i}', physical_dev=f'sd{chr(97+i)}', media_type='ssd', model='INTEL_SSD',
-                       read_buckets=(100, 0, 0, 0, 0, 0, 0, 0, 0, 0), read_bytes=100 * 4096) for i in range(1, 5)],
-        set(),
-    )
-    evals, _ = det.evaluate_window(disks)
-    e0 = next(e for e in evals if e.disk_key == 'h0:bcache0')
-    assert not e0.anomaly
+def test_short_spike_is_not_an_alert():
+    c = Cluster(hdds())
+    for _ in range(5):
+        c.run(2, reads(12, slow=3, slow_ms=300))
+        c.run(8, reads(12))
+    assert not c.alerts()
 
 
-def test_bad_disk_immediate_evict_and_shared_db_protection():
-    cfg = DetectorConfig(mode='deprioritize', bad_disk_io_error_threshold=3, bad_disk_auto_evict=True)
-    det = SlowDiskDetector(cfg)
-    guard = default_guard(10)
+def test_intermittent_slowness_found_by_tail():
+    c = Cluster(hdds())
 
-    # Baseline: osd.0 single disk; osd.1 & osd.2 share DB nvme1n1
-    det.aggregate_window([
-        make_sample(0, hostname='h0', physical_dev='sda', media_type='hdd', io_errors=0),
-        make_sample(1, hostname='h1', physical_dev='nvme1n1', role='db', media_type='nvme', io_errors=0),
-        make_sample(2, hostname='h1', physical_dev='nvme1n1', role='db', media_type='nvme', io_errors=0),
-    ], set())
-
-    # 3 EIOs on both disks: single-OSD disk osd.0 is immediately evicted; shared DB stays BAD_DISK (warn-only)
-    disks = det.aggregate_window([
-        make_sample(0, hostname='h0', physical_dev='sda', media_type='hdd', io_errors=3),
-        make_sample(1, hostname='h1', physical_dev='nvme1n1', role='db', media_type='nvme', io_errors=2),
-        make_sample(2, hostname='h1', physical_dev='nvme1n1', role='db', media_type='nvme', io_errors=2),
-    ], set())
-    evals, _ = det.evaluate_window(disks)
-    actions = det.step_state_machine(evals, guard)
-
-    assert det.states['h0:sda'].state == STATE_EVICTED
-    assert any(a.action == 'mark_out' and a.osd_id == 0 for a in actions)
-    assert det.states['h1:nvme1n1'].state == STATE_BAD_DISK
-    assert not any(a.osd_id in (1, 2) for a in actions)
+    def load(i, d):
+        d.io('read', 1000, 8)
+        if i == 2:
+            d.io('read', 30, 700)
+    c.run(5, load)
+    assert c.alerts() == ['h0:sd2']
 
 
-def test_host_correlated_multi_disk_slowness():
-    cfg = DetectorConfig(mode='deprioritize', confirm_hits=1, confirm_window=1)
-    det = SlowDiskDetector(cfg)
-    guard = default_guard(10)
-
-    # hostA has 3 distinct disks, 2 of them slow (67% >= 50%); hostB has 4 healthy disks
-    def mk(step: int):
-        s = [
-            make_sample(0, hostname='hostA', physical_dev='nvme0n1', read_buckets=(0, 0, 0, 0, 0, 0, 0, 100 * step, 0, 0), read_bytes=100 * step * 4096),
-            make_sample(1, hostname='hostA', physical_dev='nvme1n1', read_buckets=(0, 0, 0, 0, 0, 0, 0, 100 * step, 0, 0), read_bytes=100 * step * 4096),
-            make_sample(2, hostname='hostA', physical_dev='nvme2n1', read_buckets=(100 * step, 0, 0, 0, 0, 0, 0, 0, 0, 0), read_bytes=100 * step * 4096),
-        ]
-        for i in range(3, 7):
-            s.append(make_sample(i, hostname='hostB', physical_dev=f'nvme{i}n1', read_buckets=(100 * step, 0, 0, 0, 0, 0, 0, 0, 0, 0), read_bytes=100 * step * 4096))
-        return s
-
-    det.aggregate_window(mk(0), set())
-    disks = det.aggregate_window(mk(1), set())
-    evals, slow_hosts = det.evaluate_window(disks)
-    actions = det.step_state_machine(evals, guard)
-
-    assert 'hostA' in slow_hosts
-    assert len(slow_hosts['hostA']) == 2
-    assert actions == []
-
-
-def test_bg_busy_relaxes_threshold_not_pauses():
-    cfg = DetectorConfig(floor_ms={'nvme': 5.0, 'ssd': 15.0, 'bcache': 30.0, 'hdd': 60.0})
-    det = SlowDiskDetector(cfg)
-
-    # Cohort of 5 NVMe disks (median ~1ms -> normal thr = 5ms, bg_busy thr = 10ms)
-    det.aggregate_window([make_sample(i, hostname=f'h{i}') for i in range(5)], set())
-
-    # osd.0 is scrubbing and has ~7ms p95 (between 5ms and 10ms -> relaxed, NOT flagged)
-    s1 = [
-        make_sample(0, hostname='h0', read_buckets=(0, 0, 0, 100, 0, 0, 0, 0, 0, 0), read_bytes=100 * 4096)
-    ] + [
-        make_sample(i, hostname=f'h{i}', read_buckets=(100, 0, 0, 0, 0, 0, 0, 0, 0, 0), read_bytes=100 * 4096)
-        for i in range(1, 5)
-    ]
-    evals1, _ = det.evaluate_window(det.aggregate_window(s1, {0}))
-    assert not next(e for e in evals1 if e.disk_key == 'h0:nvme0n1').anomaly
-
-    # osd.0 is scrubbing and has ~190ms p95 (> 2*T = 10ms -> MUST still be flagged!)
-    s2 = [
-        make_sample(0, hostname='h0', read_buckets=(0, 0, 0, 100, 0, 0, 0, 100, 0, 0), read_bytes=200 * 4096)
-    ] + [
-        make_sample(i, hostname=f'h{i}', read_buckets=(200, 0, 0, 0, 0, 0, 0, 0, 0, 0), read_bytes=200 * 4096)
-        for i in range(1, 5)
-    ]
-    evals2, _ = det.evaluate_window(det.aggregate_window(s2, {0}))
-    assert next(e for e in evals2 if e.disk_key == 'h0:nvme0n1').anomaly
-
-
-def test_buffered_read_ge_500ms_and_persistent_device_id_key():
-    det = SlowDiskDetector(DetectorConfig(min_slow_ios=5))
-    # Same physical disk has stable device_id even if sda -> sdb across reboot
-    det.aggregate_window([
-        make_sample(0, hostname='h0', physical_dev='sda', device_id='SAMSUNG_S64H1', buffered_read_ge_500ms=0),
-    ], set())
-    disks = det.aggregate_window([
-        make_sample(0, hostname='h0', physical_dev='sdb', device_id='SAMSUNG_S64H1', buffered_read_ge_500ms=6),
-    ], set())
-    evals, _ = det.evaluate_window(disks)
-    assert len(evals) == 1
-    assert evals[0].disk_key == 'h0:SAMSUNG_S64H1'
-    assert evals[0].anomaly
-    assert any('buffered_read_ge500ms=6ops' in r for r in evals[0].reasons)
-
-
-def test_load_curve_distinguishes_busy_normal_vs_idle_slow():
-    """Disk A (high load, 40ms vs 50ms UB -> 0.8x) is healthy;
-    Disk B (low load, 40ms vs 8ms UB -> 5.0x) is confirmed slow."""
-    cfg = DetectorConfig(
-        poll_interval=60,
-        min_samples=30,
-        min_curve_samples=10,
-        risk_trigger_ratio=1.5,
-        risk_threshold=4.0,
-        floor_avg_ms={'nvme': 2.0, 'ssd': 5.0, 'bcache': 15.0, 'hdd': 8.0},
-    )
-    det = SlowDiskDetector(cfg)
-    guard = default_guard(4)
-
-    # Pre-seed historical load curves for HDD model ST8000:
-    # large_high (>100 MB/s): normal latency ~45-50ms
-    # large_low  (<20 MB/s):  normal latency ~6-8ms
-    for _ in range(15):
-        det.load_curves.record('model:ST8000', 'read', 'large_high', 50.0)
-        det.load_curves.record('model:ST8000', 'read', 'large_low', 8.0)
-
-    # Baseline snapshot
-    det.aggregate_window([
-        make_sample(0, hostname='h0', physical_dev='sda', media_type='hdd', model='ST8000'),
-        make_sample(1, hostname='h1', physical_dev='sdb', media_type='hdd', model='ST8000'),
-    ], set())
-
-    # 2 windows:
-    # osd.0 (Disk A): 200 MB/s large IO (3000 x 4MB / 60s), avg_lat = 40ms -> 40/50 = 0.8x -> HEALTHY
-    # osd.1 (Disk B): 10 MB/s large IO (150 x 4MB / 60s),   avg_lat = 40ms -> 40/8  = 5.0x -> CONFIRMED_SLOW
-    a_ops, a_bytes, a_sum = 0, 0, 0
-    b_ops, b_bytes, b_sum = 0, 0, 0
-    for _ in range(2):
-        a_ops += 3000
-        a_bytes += 3000 * (4 * 1024 * 1024)
-        a_sum += 3000 * 40000  # 40ms
-        b_ops += 150
-        b_bytes += 150 * (4 * 1024 * 1024)
-        b_sum += 150 * 40000   # 40ms
-        disks = det.aggregate_window([
-            make_sample(0, hostname='h0', physical_dev='sda', media_type='hdd', model='ST8000',
-                        read_buckets=(0, 0, 0, 0, 0, a_ops, 0, 0, 0, 0),
-                        read_bytes=a_bytes, read_lat_sum_us=a_sum),
-            make_sample(1, hostname='h1', physical_dev='sdb', media_type='hdd', model='ST8000',
-                        read_buckets=(0, 0, 0, 0, 0, b_ops, 0, 0, 0, 0),
-                        read_bytes=b_bytes, read_lat_sum_us=b_sum),
-        ], set())
-        evals, _ = det.evaluate_window(disks)
-        det.step_state_machine(evals, guard)
-
-    assert det.states['h0:sda'].state == STATE_HEALTHY
-    assert det.states['h1:sdb'].state == STATE_CONFIRMED
-    assert det.states['h1:sdb'].risk_score >= 4.0
-
-
-def test_load_curve_does_not_pollute_baseline_and_risk_decays():
-    cfg = DetectorConfig(
-        poll_interval=60,
-        min_samples=30,
-        min_curve_samples=5,
-        risk_trigger_ratio=1.5,
-        risk_threshold=4.0,
-        risk_max_step=3.0,
-        risk_decay=1.0,
-        floor_avg_ms={'nvme': 2.0, 'ssd': 5.0, 'bcache': 15.0, 'hdd': 8.0},
-    )
-    det = SlowDiskDetector(cfg)
-    guard = default_guard(2)
-
+def test_rare_slow_ios_are_ignored():
+    c = Cluster(hdds())
     for _ in range(10):
-        det.load_curves.record('model:PM9A3', 'write', 'small_low', 1.5)
+        c.run(1, lambda i, d: d.io('read', 40, 8) or (i == 2 and d.io('read', 3, 600)))
+        c.run(2, lambda i, d: d.io('read', 40, 8))
+    assert not c.alerts()
 
-    det.aggregate_window([
-        make_sample(0, hostname='h0', physical_dev='nvme0n1', media_type='nvme', model='PM9A3'),
-    ], set())
 
-    # 1 single spike window (20ms vs 2ms UB -> +3.0 risk < 4.0 threshold -> SUSPECT, NOT confirmed!)
-    disks = det.aggregate_window([
-        make_sample(0, hostname='h0', physical_dev='nvme0n1', media_type='nvme', model='PM9A3',
-                    write_buckets=(0, 0, 0, 0, 100, 0, 0, 0, 0, 0),
-                    write_bytes=100 * 4096, write_lat_sum_us=100 * 20000),
-    ], set())
-    evals, _ = det.evaluate_window(disks)
-    det.step_state_machine(evals, guard)
+def test_buffered_read_tail():
+    c = Cluster(hdds())
 
-    # Anomalous sample must NOT enter the baseline (still 10 samples, UB still 2.0ms)
-    assert len(det.load_curves._bins[('model:PM9A3', 'write', 'small_low')]) == 10
-    assert det.states['h0:nvme0n1'].state == STATE_SUSPECT
-    assert det.states['h0:nvme0n1'].risk_score == 3.0
+    def load(i, d):
+        reads(12)(i, d)
+        d.buf_slow += 6 if i == 1 else 0
+    c.run(5, load)
+    assert c.alerts() == ['h0:sd1']
 
-    # Verify persistence round-trip preserves risk_score
-    dumped = det.dump_states()
-    det2 = SlowDiskDetector(cfg)
-    det2.load_states(dumped)
-    assert det2.states['h0:nvme0n1'].risk_score == 3.0
 
-    # 3 clean windows decay risk_score 3.0 -> 2.0 -> 1.0 -> 0.0 -> HEALTHY
-    w_ops, w_sum = 100, 100 * 20000
-    for _ in range(3):
-        w_ops += 100
-        w_sum += 100 * 1000  # 1ms
-        disks = det.aggregate_window([
-            make_sample(0, hostname='h0', physical_dev='nvme0n1', media_type='nvme', model='PM9A3',
-                        write_buckets=(w_ops - 100, 0, 0, 0, 100, 0, 0, 0, 0, 0),
-                        write_bytes=w_ops * 4096, write_lat_sum_us=w_sum),
-        ], set())
-        evals, _ = det.evaluate_window(disks)
-        det.step_state_machine(evals, guard)
+# -- normal situations that must not raise an alert
 
-    assert det.states['h0:nvme0n1'].risk_score == 0.0
-    assert det.states['h0:nvme0n1'].state == STATE_HEALTHY
 
+def test_buffered_read_tail_of_the_only_busy_disk():
+    """A backfill target reads its metadata slowly while its peers are idle."""
+    c = Cluster(hdds())
+
+    def load(i, d):
+        d.io('read', 2000 if i == 1 else 100, 12)
+        d.buf_slow += 6 if i == 1 else 0
+    c.run(10, load)
+    assert not c.alerts()
+
+
+def test_cluster_wide_workload_change():
+    """All disks get slower at the same load: also right after, also for ever."""
+    c = Cluster(hdds())
+    c.run(50, reads(12))
+    for _ in range(200):
+        c.run(1, reads(45))
+        assert not c.alerts() and not c.slow_now
+    # and a slow disk is still found against the new normal
+    c.run(5, reads(45, slow=5, slow_ms=250))
+    assert c.alerts() == ['h1:sd5']
+
+
+def test_busy_disk_is_not_slow():
+    """Few small reads on a disk that streams large writes."""
+    c = Cluster(hdds())
+
+    def load(i, d):
+        d.io('read', 600, 90 if i == 0 else 12)
+        d.io('write', 1500 if i == 0 else 600, 60 if i == 0 else 10, MB4 if i == 0 else KB4)
+    c.run(40, load)
+    assert not c.alerts()
+
+
+def test_light_load_is_judged_by_less_loaded_peers():
+    c = Cluster(hdds())
+
+    def load(ms):
+        return lambda i, d: d.io('read', 2400 if i == 1 else 200, ms if i == 1 else 8)
+    c.run(10, load(50))  # above the usual limit, but it has more load
+    assert not c.alerts()
+    c.run(5, load(90))
+    assert c.alerts() == ['h0:sd1']
+
+
+def test_light_load_with_larger_ios():
+    """A hot disk that got slow: little load is left, with larger IOs than its peers."""
+    c = Cluster(hdds())
+
+    def load(ms, size=170 * 1024):
+        return lambda i, d: (d.io('write', 370, ms, size) if i == 1 else d.io('write', 200, 8, 14 * 1024))
+    c.run(10, load(20))
+    assert not c.alerts()
+    c.run(5, load(180))
+    assert c.alerts() == ['h0:sd1']
+    c = Cluster(hdds())
+    c.run(10, load(180, MB4))  # these take long on every disk
+    assert not c.alerts()
+
+
+def test_queueing_of_the_only_loaded_disk_is_not_slow():
+    c = Cluster(hdds())
+    c.run(10, lambda i, d: d.io('read', 6600 if i == 1 else 200, 200 if i == 1 else 8))
+    assert not c.alerts()
+    ev = next(e for e in c.evals if e.disk_key == 'h0:sd1')
+    assert ev.metrics_summary['judged_by']['read'].startswith('nothing: too few peers')
+
+
+def test_hot_disk_is_judged_by_history():
+    """One disk always has most of the load, and then gets slower."""
+    c = Cluster(hdds())
+    rnd = random.Random(2)
+
+    def load(n, ms):
+        return lambda i, d: d.io('read', n if i == 1 else 200, ms * rnd.uniform(0.8, 1.25) if i == 1 else 8)
+    c.run(26 * 60, load(9000, 25))
+    assert not c.alerts()
+    c.run(5, load(9000, 90))
+    assert c.alerts() == ['h0:sd1']
+
+
+def test_scrubbing_disk_is_judged_by_the_history_of_scrubs():
+    """Only the disk that scrubs has a high load; every disk scrubs now and then."""
+    c = Cluster(hdds())
+    rnd = random.Random(3)
+
+    def run(windows, slow_ms=0):
+        for w in range(windows):
+            n = 1 if slow_ms else w // 10 % len(c.disks)
+            c.busy = set(c.disks[n].osds)
+            c.run(1, lambda i, d: d.io('read', 22000 if i == n else 1000,
+                                       (slow_ms or 19) * rnd.uniform(0.8, 1.25) if i == n else 5, 64 * 1024))
+    run(60)
+    run(8, slow_ms=110)
+    assert not c.alerts()  # not known yet
+    c.det.states.clear()
+    run(27 * 60)
+    assert not c.alerts()
+    assert any(k.endswith('+background') for k in c.det.history.cohorts)
+    run(5, slow_ms=110)
+    assert c.alerts() == ['h0:sd1']
+
+
+def test_slow_scrub_with_less_load_than_any_healthy_scrub():
+    """Seen on real HDDs: 25 ms at a load of 2500, with 90 ms more only half of it."""
+    c = Cluster(hdds())
+    everyone = {o for d in c.disks for o in d.osds}
+    c.busy = everyone
+    c.run(26 * 60, lambda i, d: d.io('read', 150000, 25, 64 * 1024))
+    assert not c.alerts()
+    c.busy = set(c.disks[2].osds)
+    c.run(20, lambda i, d: d.io('read', 45000 if i == 2 else 600, 38 if i == 2 else 5, 64 * 1024))
+    assert not c.alerts()
+    c.run(5, lambda i, d: d.io('read', 45000 if i == 2 else 600, 114 if i == 2 else 5, 64 * 1024))
+    assert c.alerts() == ['h0:sd2']
+
+
+def test_slow_disk_among_scrubbing_disks():
+    c = Cluster(hdds())
+    c.busy = {o for d in c.disks for o in d.osds}
+    c.run(20, lambda i, d: d.io('read', 9000, 41 if i == 2 else 25, 64 * 1024))
+    assert not c.alerts()
+    c.run(5, lambda i, d: d.io('read', 9000, 114 if i == 2 else 25, 64 * 1024))
+    assert c.alerts() == ['h0:sd2']
+
+
+def test_less_loaded_but_slower_disk_is_slow():
+    c = Cluster(hdds())
+
+    def load(i, d):
+        d.io('read', 200 if i == 0 else 900, 100 if i == 0 else 12)
+    c.run(5, load)
+    assert c.alerts() == ['h0:sd0']
+
+
+def test_different_io_size_is_not_compared():
+    c = Cluster(hdds())
+    c.run(20, lambda i, d: d.io('read', 100, 60 if i == 0 else 8, MB4 if i == 0 else KB4))
+    assert not c.alerts()
+
+
+def test_disks_with_another_use_are_not_peers():
+    """HDDs that also hold RocksDB are slower than those with a DB on flash."""
+    disks = hdds(12)
+    for d in disks[6:]:
+        d.role = 'slow'
+    c = Cluster(disks)
+    c.run(20, lambda i, d: d.io('write', 600, 80 if i < 6 else 9))
+    assert not c.alerts() and not c.det.slow_hosts
+
+
+def test_background_work_relaxes_but_does_not_hide():
+    c = Cluster(hdds())
+    c.busy = {0}
+    c.run(20, reads(12, slow=0, slow_ms=50))
+    assert not c.alerts()
+    c.run(5, reads(12, slow=0, slow_ms=200))
+    assert c.alerts() == ['h0:sd0']
+
+
+def test_low_absolute_latency_is_never_slow():
+    disks = [Disk(f'h{i}', 'nvme0n1', [i], 'nvme', 'PM9A3') for i in range(6)]
+    c = Cluster(disks)
+    c.run(20, lambda i, d: d.io('write', 9000, 1.2 if i == 0 else 0.05))
+    assert not c.alerts()
+
+
+def test_volatile_write_cache_settings_may_differ():
+    """Seen on real HDDs: the same commit cost, paid in the write or in the flush."""
+    c = Cluster(hdds())
+
+    def load(i, d):
+        if i % 4 == 0:
+            d.io('write', 1200, 0.7)
+            d.io('flush', 1100, 25, 0)
+        else:
+            d.io('write', 1200, 9)
+            d.io('flush', 1100, 0.5, 0)
+    c.run(20, load)
+    assert not c.alerts() and not c.slow_now
+
+    def slow(i, d):
+        load(i, d)
+        if i == 4:
+            d.io('flush', 200, 600, 0)
+    c.run(5, slow)
+    assert c.alerts() == ['h1:sd4']
+
+
+# -- few peers: history, then an absolute limit
+
+
+def few(n=2):
+    return [Disk(f'h{i}', 'nvme9n1', [i], 'nvme', 'DBDISK', 'db') for i in range(n)]
+
+
+def test_history_needs_a_day_and_then_works():
+    c = Cluster(few())
+    c.run(23 * 60, reads(3))
+    c.run(20, reads(3, slow=0, slow_ms=15))
+    assert not c.alerts()
+    c.run(120, reads(3))
+    c.run(5, reads(3, slow=0, slow_ms=15))
+    assert c.alerts() == ['h0:nvme9n1']
+
+
+def test_history_learns_a_new_workload():
+    c = Cluster(few())
+    c.run(26 * 60, reads(3))
+    c.run(300, reads(9))
+    assert not c.alerts()
+
+
+def test_absolute_limit_without_peers():
+    c = Cluster(few(1))
+    c.run(5, reads(20))
+    assert not c.alerts()
+    c.run(5, reads(60))
+    assert c.alerts() == ['h0:nvme9n1']
+
+
+def test_history_size_does_not_grow_with_time():
+    h = LatencyHistory()
+    for i in range(20000):
+        h.record('c', 'read', 100, KB4, 10 + i % 7, i * 60.0, f'sd{i % 50}')
+    assert len(h.cohorts['c']) == 1 and len(h.cohorts['c']['read|6|0']['h']) < 8
+    ub = h.upper_bound('c', 'read', 100, KB4, 20000 * 60.0, 24)
+    assert 16 <= ub <= 20
+    assert all(len(v) <= h.MIN_DISKS for v in h.cohorts['c']['read|6|0']['d'].values())
+
+
+def test_slow_disks_do_not_become_normal():
+    """Two disks were slow before there was enough history to judge them."""
+    h = LatencyHistory()
+
+    def limit():
+        return h.upper_bound('c', 'read', 100, KB4, 5000 * 60.0, 24)
+    for i in range(1000):
+        h.record('c', 'read', 100, KB4, 100, i * 60.0, f'slow{i % 2}')
+    for i in range(1000, 1150):
+        h.record('c', 'read', 100, KB4, 10, i * 60.0, f'sd{i % 4}')
+    assert limit() is None  # what is known is mostly from the slow disks
+    for i in range(1150, 1400):
+        h.record('c', 'read', 100, KB4, 10, i * 60.0, f'sd{i % 4}')
+    assert 10 <= limit() <= 12.5
+    for i in range(1400, 1700):  # a third disk: this is what the load does
+        h.record('c', 'read', 100, KB4, 100, i * 60.0, 'sd0')
+    assert 100 <= limit() <= 125
+
+
+# -- stalls
+
+
+def test_stall_without_any_completed_io():
+    c = Cluster(hdds())
+    c.run(5, reads(12))
+
+    def load(i, d):
+        if i == 0:
+            d.oldest += 60000
+            d.stall += 60000
+        else:
+            d.io('read', 600, 12)
+    c.run(1, load)
+    assert not c.alerts()
+    c.run(1, load)
+    assert c.alerts() == ['h0:sd0']
+
+
+def test_hung_disk_whose_osd_went_down():
+    c = Cluster(hdds())
+    c.run(5, reads(12))
+    c.disks[0].oldest = 18000  # last report before the OSD was marked down
+
+    def load(i, d):
+        if i:
+            d.io('read', 600, 12)
+    c.run(2, load)
+    assert c.alerts() == ['h0:sd0']
+    c.run(30, load)
+    assert c.alerts() == ['h0:sd0']
+    c.disks[0].zero()
+    c.up_from[0] = 2
+    c.run(16, reads(12))
+    assert not c.alerts()
+
+
+def test_stall_streak_needs_consecutive_windows():
+    c = Cluster(hdds())
+    for _ in range(4):
+        c.disks[0].stall += 10000
+        c.run(1, lambda i, d: None)
+        c.run(1, lambda i, d: None)
+    assert not c.alerts()
+
+
+def test_stalls_on_all_peers_are_load():
+    c = Cluster(hdds())
+
+    def load(i, d):
+        d.stall += 20000
+        d.io('write', 600, 200, MB4)
+    c.run(20, load)
+    assert not c.alerts()
+
+
+def test_bcache_ignores_flash_stall_counter():
+    disks = [Disk(f'h{i}', 'bcache0', [i], 'bcache', '') for i in range(6)]
+    c = Cluster(disks)
+
+    def load(i, d):
+        d.io('read', 600, 12)
+        d.stall += 30000 if i == 0 else 0
+    c.run(20, load)
+    assert not c.alerts()
+
+
+# -- hosts
+
+
+def test_slow_host_needs_several_windows():
+    c = Cluster(hdds(), mode='deprioritize')
+
+    def load(i, d):
+        d.io('read', 600, 100 if i < 3 else 12)
+    c.run(1, load)
+    assert c.slow_now and not c.det.slow_hosts
+    c.run(4, load)
+    assert list(c.det.slow_hosts) == ['h0 hdd'] and not c.alerts() and not c.log
+    c.run(8, reads(12))
+    assert not c.det.slow_hosts
+
+
+# -- shared disks
+
+
+def test_shared_disk_with_one_osd_up_is_still_shared():
+    disks = [Disk(f'h{i}', 'nvme0n1', [i * 3, i * 3 + 1, i * 3 + 2], 'nvme', 'PM9A3')
+             for i in range(6)]
+    c = Cluster(disks, mode='evict', evict_after_windows=1, bad_disk_auto_evict=True)
+    c.down = {0, 1}
+    c.run(10, reads(0.5, slow=0, slow_ms=40))
+    assert c.state(0) == STATE_CONFIRMED and c.det.states['h0:nvme0n1'].osd_ids == [0, 1, 2]
+    disks[0].err = 5
+    c.run(3, reads(0.5, slow=0, slow_ms=40))
+    assert c.state(0) == STATE_BAD_DISK and c.log == []
+
+
+# -- windows
+
+
+def test_rate_uses_the_real_interval():
+    c = Cluster(hdds())
+    c.run(1, reads(12, count=600), step=60)
+    a = c.det.states['h0:sd0'].last_summary['load']
+    c.run(1, reads(12, count=1200), step=120)
+    b = c.det.states['h0:sd0'].last_summary['load']
+    assert abs(a - b) < 0.5
+
+
+def test_window_after_a_pause_is_dropped():
+    c = Cluster(hdds())
+    c.run(1, reads(12, slow=0, slow_ms=500), step=3600)
+    assert c.evals == []
+
+
+def test_restarted_osd_starts_a_new_window():
+    c = Cluster(hdds())
+    c.run(3, reads(12))
+    c.disks[0].zero()
+    c.disks[0].io('read', 50000, 400)  # already more than before the restart
+    c.up_from[0] = 2
+    c.sample()
+    assert 'h0:sd0' not in [e.disk_key for e in c.evals]
+
+
+# -- bad disks
+
+
+def test_io_errors_warn_only_and_expire():
+    c = Cluster(hdds(), mode='deprioritize')
+    c.disks[0].err = 3
+    c.run(1, reads(12))
+    assert c.state(0) == STATE_BAD_DISK and c.log == []
+    c.run(23 * 60, reads(12))
+    assert c.state(0) == STATE_BAD_DISK
+    c.run(61, reads(12))
+    assert c.state(0) == STATE_HEALTHY
+
+
+def test_bad_disk_evict_is_opt_in():
+    c = Cluster(hdds(), mode='evict', bad_disk_auto_evict=True)
+    c.disks[0].err = 3
+    c.run(1, reads(12))
+    assert c.log == [('mark_out', 0, None)] and c.state(0) == STATE_EVICTED
+
+
+# -- deprioritize
+
+
+def mitigated(**cfg):
+    c = Cluster(hdds(), **dict(dict(mode='deprioritize', recover_windows=3), **cfg))
+    c.aff[0] = 0.8
+    c.run(5, reads(12, slow=0, slow_ms=90))
+    assert c.state(0) == STATE_MITIGATED and c.aff[0] == 0.0
+    return c
+
+
+def test_gradual_recovery_restores_the_original_affinity():
+    c = mitigated()
+    c.run(20, reads(12))
+    assert [v for _, _, v in c.log] == [0.0, 0.2, 0.4, 0.8]
+    assert c.state(0) == STATE_HEALTHY and not c.det.states['h0:sd0'].orig_affinities
+
+
+def test_relapse_during_recovery():
+    c = mitigated()
+    c.run(4, reads(12))
+    assert c.aff[0] == 0.2
+    c.run(6, reads(12, slow=0, slow_ms=90))
+    assert c.aff[0] == 0.0 and c.det.states['h0:sd0'].relapse_count == 1
+
+
+def test_mode_warn_undoes_and_changes_nothing_more():
+    c = mitigated()
+    c.det.cfg.mode = 'warn'
+    c.run(1, reads(12, slow=0, slow_ms=90))
+    assert c.aff[0] == 0.8 and c.state(0) == STATE_CONFIRMED
+    del c.log[:]
+    c.run(30, reads(12, slow=0, slow_ms=90))
+    assert c.log == []
+
+
+def test_failed_command_is_retried():
+    c = Cluster(hdds(), mode='deprioritize', recover_windows=3)
+    c.fail = True
+    c.run(6, reads(12, slow=0, slow_ms=90))
+    assert c.state(0) == STATE_CONFIRMED and c.aff[0] == 1.0
+    c.fail = False
+    c.run(1, reads(12, slow=0, slow_ms=90))
+    assert c.state(0) == STATE_MITIGATED and c.aff[0] == 0.0
+    c.run(8, reads(12))
+    c.fail = True
+    c.run(5, reads(12))
+    assert c.state(0) == STATE_HEALTHY and c.aff[0] != 1.0
+    c.fail = False
+    c.run(1, reads(12))
+    assert c.aff[0] == 1.0
+
+
+def test_affinity_changed_by_admin_is_kept():
+    c = mitigated()
+    c.aff[0] = 0.5
+    c.run(20, reads(12))
+    assert c.aff[0] == 0.5 and c.state(0) == STATE_HEALTHY
+
+
+def test_state_survives_failover():
+    c = mitigated()
+    from slowdisk.detector import DiskStateRecord
+    stored = {k: s.to_store() for k, s in c.det.states.items() if s.worth_storing()}
+    assert list(stored) == ['h0:sd0']
+    det = SlowDiskDetector(c.det.cfg)
+    det.states = {k: DiskStateRecord.from_dict(v) for k, v in stored.items()}
+    c.det = det
+    c.run(25, reads(12))
+    assert c.aff[0] == 0.8 and c.state(0) == STATE_HEALTHY
+
+
+def test_mitigation_limit():
+    c = Cluster(hdds(40), mode='deprioritize')
+    c.run(6, lambda i, d: d.io('read', 600, 100 if i % 13 == 0 else 12))
+    assert len(c.alerts()) == 4
+    assert sum(1 for a in c.aff.values() if a == 0.0) == 2
+
+
+# -- evict
+
+
+def test_evict_guardrails():
+    for guard in (dict(noout=True), dict(noout_osds={0}), dict(has_unhealthy_pgs=True),
+                  dict(projected_used_ratio_without_osd={0: 0.9})):
+        c = mitigated(mode='evict', evict_after_windows=2)
+        c.guard = guard
+        c.run(10, reads(12, slow=0, slow_ms=90))
+        assert c.state(0) == STATE_MITIGATED and not c.out
+        c.guard = {}
+        c.run(1, reads(12, slow=0, slow_ms=90))
+        assert c.out == {0} and c.state(0) == STATE_EVICTED
+
+
+def test_evicted_record_ends():
+    # taken back in by an admin
+    c = mitigated(mode='evict', evict_after_windows=1)
+    c.run(1, reads(12, slow=0, slow_ms=90))
+    assert c.out == {0}
+    c.out = set()
+    c.run(1, reads(12))
+    assert c.state(0) == STATE_HEALTHY and c.aff[0] == 0.8
+    # disk replaced
+    c = mitigated(mode='evict', evict_after_windows=1)
+    c.run(1, reads(12, slow=0, slow_ms=90))
+    c.disks[0] = Disk('h0', 'new', [0])
+    c.out = set()
+    c.run(1, reads(12))
+    assert 'h0:sd0' not in c.det.states
+    # the slot is free again
+    c.run(10, reads(12, slow=5, slow_ms=90))
+    assert c.out == {5}
+
+
+def test_disk_without_metadata_is_not_forgotten():
+    c = mitigated()
+    known = c.disk_osds()
+    del known['h0:sd0']
+    c.det.reconcile(c.ctx(), known, {0})
+    assert 'h0:sd0' in c.det.states and known['h0:sd0'] == {0}

@@ -115,6 +115,7 @@ README*                                         @ceph/doc-writers
 /src/pybind/mgr/osd_support                     @ceph/core
 /src/pybind/mgr/pg_autoscaler                   @ceph/core
 /src/pybind/mgr/progress                        @ceph/core
+/src/pybind/mgr/slowdisk                        @ceph/core
 /src/pybind/mgr/requirements.txt                @ceph/core
 /src/pybind/mgr/tox.ini                         @ceph/core
 /src/test/librados                              @ceph/core

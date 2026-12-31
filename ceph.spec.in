@@ -2382,6 +2382,7 @@ fi
 %{_datadir}/ceph/mgr/pg_autoscaler
 %{_datadir}/ceph/mgr/progress
 %{_datadir}/ceph/mgr/rbd_support
+%{_datadir}/ceph/mgr/slowdisk
 %{_datadir}/ceph/mgr/status
 %{_datadir}/ceph/mgr/telemetry
 %{_datadir}/ceph/mgr/volumes
