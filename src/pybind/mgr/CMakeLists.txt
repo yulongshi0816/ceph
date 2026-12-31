@@ -49,6 +49,7 @@ set(mgr_modules
   rgw
   # rook (optional)
   selftest
+  slowdisk
   smb
   snap_schedule
   stats
