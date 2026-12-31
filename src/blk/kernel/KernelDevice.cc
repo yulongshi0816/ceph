@@ -639,6 +639,30 @@ int KernelDevice::choose_fd(bool buffered, int write_hint) const
   return buffered ? fd_buffereds[write_hint] : fd_directs[write_hint];
 }
 
+static bool is_expected_ioerr(const int r)
+{
+  // https://lxr.missinglinkelectronics.com/linux+v4.15/block/blk-core.c#L135
+  return (r == -EOPNOTSUPP || r == -ETIMEDOUT || r == -ENOSPC ||
+	  r == -ENOLINK || r == -EREMOTEIO || r == -EAGAIN || r == -EIO ||
+	  r == -ENODATA || r == -EILSEQ || r == -ENOMEM ||
+#if defined(__linux__)
+	  r == -EREMCHG || r == -EBADE
+#elif defined(__FreeBSD__)
+	  r == - BSM_ERRNO_EREMCHG || r == -BSM_ERRNO_EBADE
+#endif
+	  );
+}
+
+void KernelDevice::_note_io_error(int r, bool write, uint64_t off, uint64_t len)
+{
+  // The callers do not survive these errors: have the crash report name the
+  // device, as the counters die with the process.
+  if (is_expected_ioerr(r)) {
+    // 0 = read, 1 = write, like aio_lio_opcode
+    note_io_error_event(devname.c_str(), path.c_str(), r, write ? 1 : 0, off, len);
+  }
+}
+
 int KernelDevice::flush()
 {
   // protect flush with a mutex.  note that we are not really protecting
@@ -683,6 +707,7 @@ int KernelDevice::flush()
     }
     r = -errno;
     derr << __func__ << " fdatasync got: " << cpp_strerror(r) << dendl;
+    _note_io_error(r, true, 0, 0);
     ceph_abort();
   }
   uint64_t flush_lat_us = (flush_end_ns - flush_start_ns) / 1000ULL;
@@ -859,20 +884,6 @@ void KernelDevice::discard_drain()
     need_notify = true;
     discard_cond.wait(l);
   }
-}
-
-static bool is_expected_ioerr(const int r)
-{
-  // https://lxr.missinglinkelectronics.com/linux+v4.15/block/blk-core.c#L135
-  return (r == -EOPNOTSUPP || r == -ETIMEDOUT || r == -ENOSPC ||
-	  r == -ENOLINK || r == -EREMOTEIO || r == -EAGAIN || r == -EIO ||
-	  r == -ENODATA || r == -EILSEQ || r == -ENOMEM ||
-#if defined(__linux__)
-	  r == -EREMCHG || r == -EBADE
-#elif defined(__FreeBSD__)
-	  r == - BSM_ERRNO_EREMCHG || r == -BSM_ERRNO_EBADE
-#endif
-	  );
 }
 
 void KernelDevice::_aio_thread()
@@ -1337,6 +1348,7 @@ int KernelDevice::_sync_write(uint64_t off, bufferlist &bl, bool buffered, int w
       }
       r = -errno;
       derr << __func__ << " pwritev error: " << cpp_strerror(r) << dendl;
+      _note_io_error(r, true, o, left);
       return r;
     }
     o += r;
@@ -1368,6 +1380,7 @@ int KernelDevice::_sync_write(uint64_t off, bufferlist &bl, bool buffered, int w
       }
       r = -errno;
       derr << __func__ << " sync_file_range error: " << cpp_strerror(r) << dendl;
+      _note_io_error(r, true, off, len);
       return r;
     }
   }
@@ -1738,6 +1751,7 @@ int KernelDevice::read(uint64_t off, uint64_t len, bufferlist *pbl,
       r = -EIO;
     } else {
       r = -errno;
+      _note_io_error(r, false, off, len);
     }
     derr << __func__ << " 0x" << std::hex << off << "~" << std::left
          << std::dec << " error: " << cpp_strerror(r) << dendl;
@@ -1835,6 +1849,7 @@ int KernelDevice::direct_read_unaligned(uint64_t off, uint64_t len, char *buf)
     r = -errno;
     derr << __func__ << " 0x" << std::hex << off << "~" << len << std::dec
       << " error: " << cpp_strerror(r) << dendl;
+    _note_io_error(r, false, off, len);
     goto out;
   }
   ceph_assert((uint64_t)r == aligned_len);
@@ -1894,6 +1909,7 @@ int KernelDevice::read_random(uint64_t off, uint64_t len, char *buf,
           r = -errno;
           derr << __func__ << " 0x" << std::hex << off << "~" << left
             << std::dec << " error: " << cpp_strerror(r) << dendl;
+          _note_io_error(r, false, off, left);
           goto out;
         }
         off += r;
@@ -1940,6 +1956,7 @@ int KernelDevice::read_random(uint64_t off, uint64_t len, char *buf,
       derr << __func__ << " direct_aligned_read" << " 0x" << std::hex
 	   << off << "~" << std::left << std::dec << " error: " << cpp_strerror(r)
         << dendl;
+      _note_io_error(r, false, off, len);
       goto out;
     }
     ceph_assert((uint64_t)r == len);

@@ -134,6 +134,7 @@ private:
 
   void _record_io_lat(int base_counter, uint64_t lat_us) const;
   void _update_inflight_stats(uint64_t now_ms);
+  void _note_io_error(int r, bool write, uint64_t off, uint64_t len);
 
   struct AioCompletionThread : public Thread {
     KernelDevice *bdev;
